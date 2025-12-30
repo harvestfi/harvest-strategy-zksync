@@ -21,16 +21,16 @@ module.exports = {
       },
       chainId: 324,
       zksync: true,
-      ethNetwork: `https://eth-mainnet.alchemyapi.io/v2/${secret.alchemyKey}`,
+      ethNetwork: `https://eth-mainnet.g.alchemy.com/v2/${secret.alchemyKey}`,
       forking: {
         url: `https://zksync-mainnet.g.alchemy.com/v2/${secret.alchemyKey}`,
         // blockNumber: 32302450, // <-- edit here
       },
     },
     mainnet: {
-      url: `https://zksync-mainnet.g.alchemy.com/v2/${secret.alchemyKey}`,
+      url: `https://mainnet.era.zksync.io`,
       zksync: true,
-      ethNetwork: `https://eth-mainnet.alchemyapi.io/v2/${secret.alchemyKey}`,
+      ethNetwork: `https://eth-mainnet.g.alchemy.com/v2/${secret.alchemyKey}`,
       accounts: {
         mnemonic: secret.mnemonic,
       },
