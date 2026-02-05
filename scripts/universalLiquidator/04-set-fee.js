@@ -7,8 +7,8 @@ async function main() {
     
     const registry = await zksyncEthers.getContractAt("IDex", addresses.UniversalLiquidator.Dexes.uniV3.address, wallet);
     await registry.setFee(
+      "0xD78ABD81a3D57712a3af080dc4185b698Fe9ac5A",
       "0x5AEa5775959fBC2557Cc8789bC1bf90A239D9a91",
-      "0x1d17CBcF0D6D143135aE902365D2E5e2A16538D4",
       3000,
     );
 }
