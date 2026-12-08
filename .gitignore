@@ -18,8 +18,6 @@ secret.json
 secret*.json
 dev-keys.json
 
-package-lock.json
-
 .DS_Store
 settings.json
 

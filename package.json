@@ -7,7 +7,6 @@
     "test": "test"
   },
   "scripts": {
-    "postinstall": "patch-package",
     "test": "echo \"Error: please run tests individually\" && exit 1"
   },
   "repository": {
@@ -21,9 +20,9 @@
   "homepage": "https://github.com/harvestfi/harvest-strategy-zksync#readme",
   "dependencies": {
     "@matterlabs/hardhat-zksync": "1.3.0",
+    "@nomicfoundation/hardhat-verify": "2.0.12",
     "@nomiclabs/hardhat-truffle5": "2.0.7",
     "@nomiclabs/hardhat-web3": "2.0.1",
-    "@nomicfoundation/hardhat-verify": "2.0.12",
     "@openzeppelin/contracts": "4.9.5",
     "@openzeppelin/contracts-upgradeable": "4.3.3",
     "@openzeppelin/test-helpers": "0.5.16",
@@ -31,7 +30,7 @@
     "ethers": "6.13.5",
     "hardhat": "2.22.17",
     "hardhat-contract-sizer": "2.10.0",
-    "patch-package": "^8.0.0",
-    "prompt": "1.3.0"
+    "prompt": "1.3.0",
+    "undici": "6.29.2"
   }
 }
