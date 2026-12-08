@@ -4,7 +4,7 @@ This [Hardhat](https://hardhat.org/) environment is configured to use Mainnet fo
 
 ## Installation
 
-1. Run `npm install` to install all the dependencies.
+1. Run `npm install` to install all the dependencies. Any current Node LTS works (tested on Node 24).
 2. Sign up on [Alchemy](https://dashboard.alchemyapi.io/signup/). We recommend using Alchemy over Infura to allow for a reproducible
 Mainnet fork testing environment as well as efficiency due to caching.
 3. Create a file `dev-keys.json`:
@@ -13,12 +13,32 @@ Mainnet fork testing environment as well as efficiency due to caching.
       "alchemyKey": "<your-alchemy-key>"
     }
   ```
+  The file is optional: without it the public zkSync RPC is used, which is slow and rate limited. Optional keys are
+  `mnemonic` (the account used for `--network mainnet` and as the default wallet on a fork) and `etherscanAPI`.
+  `ALCHEMY_KEY`, `ZKSYNC_RPC_URL`, `ETH_RPC_URL`, `MNEMONIC` and `ETHERSCAN_API_KEY` environment variables override the file.
 
 ## Run
 
-All tests are located under the `test` folder.
+All tests are located under the `test` folder and run against a local fork of zkSync Era mainnet. `npx hardhat test` on its own
+starts an empty in-memory node (the zksync plugin ignores `forking`), so start the fork first and point the tests at it:
 
-1. Run `npx hardhat test [test file location]`: `npx hardhat test ./test/balancer/wsteth-usdc.js` (if for some reason the NodeJS heap runs out of memory, make sure to explicitly increase its size via `export NODE_OPTIONS=--max_old_space_size=4096`). This will produce the following output:
+1. Start the fork in one terminal and keep it running. Each test file states the block it was developed at:
+  ```
+  npx hardhat fork --block 73300715
+  ```
+  Omit `--block` to fork the latest block. The task reads the protocol version of the forked block and passes it to
+  `anvil-zksync`; with the wrong one every call on a forked contract silently returns empty data. The `anvil-zksync` release is
+  pinned in `hardhat.config.js` (`zksyncAnvil.version`) and has to be bumped after a mainnet protocol upgrade, the symptom being
+  ``unknown variant `VersionNN` `` on startup. Very old blocks may need an older release.
+2. Run a test in a second terminal with `--network local`: `npx hardhat test ./test/venus/zk-mint-paused.js --network local`
+   (if for some reason the NodeJS heap runs out of memory, make sure to explicitly increase its size via
+   `export NODE_OPTIONS=--max_old_space_size=4096`).
+
+Tests written with `test/utilities/fork-utils.js` impersonate governance and holders on the fork and need no key. The older
+happy-path tests take governance from `zksyncEthers.getWallet()`, so they only pass when `dev-keys.json` holds the governance
+mnemonic. Scripts and tests only ever broadcast to mainnet when run with `--network mainnet`.
+
+A happy-path test produces output like the following:
   ```
   Arbitrum Mainnet Balancer wstETH-USDC
 Impersonating...

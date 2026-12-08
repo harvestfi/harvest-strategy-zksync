@@ -9,6 +9,8 @@ import "../../base/upgradability/BaseUpgradeableStrategy.sol";
 import "../../base/interface/reactorFusion/CTokenInterface.sol";
 import "../../base/interface/reactorFusion/IComptroller.sol";
 import "../../base/interface/venus/IRewardsDistributor.sol";
+import "../../base/interface/venus/IVenusComptroller.sol";
+import "../../base/interface/venus/IVenusVToken.sol";
 import "../../base/interface/IRewardPrePay.sol";
 
 contract VenusFoldStrategy is BaseUpgradeableStrategy {
@@ -18,6 +20,10 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
 
   address public constant harvestMSIG = address(0x6a74649aCFD7822ae8Fb78463a9f2192752E5Aa2);
   address public constant _rewardPrePay = address(0xbB17B5689DcC01A42d976255C20BD86fEe7f96Cf);
+
+  // Venus comptroller action ids, see IVenusComptroller
+  uint8 internal constant ACTION_MINT = 0;
+  uint8 internal constant ACTION_BORROW = 2;
 
   // additional storage slots (on top of BaseUpgradeableStrategy ones) are defined here
   bytes32 internal constant _CTOKEN_SLOT = 0x316ad921d519813e6e41c0e056b79e4395192c2b101f8b61cf5b94999360d568;
@@ -123,7 +129,11 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
     _accrueFee();
     uint256 fee = pendingFee();
     if (fee > 100) {
-      _redeem(fee);
+      // Never ask Venus for more than it holds for us or can pay out: after an emergencyExit the
+      // position left behind can be a hair below the pending fee (redemptions round up). Whatever
+      // is missing is paid from the idle balance below, and the rest of the fee stays pending.
+      uint256 supplied = CTokenInterface(cToken()).balanceOfUnderlying(address(this));
+      _redeem(Math.min(fee, Math.min(supplied, _redeemableCash())));
       address _underlying = underlying();
       fee = Math.min(fee, IERC20(_underlying).balanceOf(address(this)));
       uint256 balanceIncrease = fee.mul(feeDenominator()).div(totalFeeNumerator());
@@ -172,15 +182,12 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
     if (claim) {
       _handleFee();
       _claimReward();
-      uint256 prePayAmount;
-      if (IRewardPrePay(rewardPrePay()).claimable(address(this)) > 0) {
-        prePayAmount = _claimPrePay();
-      }
-      _liquidateReward(prePayAmount);
+      _liquidateReward(_claimPendingPrePay());
     } else {
       _accrueFee();
     }
-    _redeemMaximum();
+    // only the emergency exit (claim == false) may leave part of the position behind
+    _redeemMaximum(!claim);
   }
 
   function continueInvesting() public onlyGovernance {
@@ -200,10 +207,10 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
     _redeemPartial(toRedeem);
     // transfer the amount requested (or the amount we have) back to vault()
     IERC20(_underlying).safeTransfer(vault(), amountUnderlying);
-    balance = IERC20(_underlying).balanceOf(address(this));
-    if (balance > 0) {
-      _investAllUnderlying();
-    }
+    // Venus rounds redemptions up to whole vTokens, so up to one vToken's worth of underlying
+    // (about 1e10 wei for an 18-decimals asset) usually stays behind. It is NOT supplied back here:
+    // a withdrawal must keep working when the market stops accepting deposits (paused or capped).
+    // The dust is used by the next withdrawal or invested by the next doHardWork.
     _updateStoredBalance();
   }
 
@@ -221,11 +228,7 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
   function doHardWork() public restricted {
     _handleFee();
     _claimReward();
-    uint256 prePayAmount;
-    if (IRewardPrePay(rewardPrePay()).claimable(address(this)) > 0) {
-      prePayAmount = _claimPrePay();
-    }
-    _liquidateReward(prePayAmount);
+    _liquidateReward(_claimPendingPrePay());
     _investAllUnderlying();
     _updateStoredBalance();
   }
@@ -241,10 +244,26 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
 
   function _claimReward() internal {
     address[] memory rewardDistributors = IComptroller(comptroller()).getRewardDistributors();
+    // Claim for our own market only: the one-argument claimRewardToken walks every market of the
+    // pool and reverts as soon as Venus unlists any of them.
+    address[] memory markets = new address[](1);
+    markets[0] = cToken();
     for (uint256 i = 0; i < rewardDistributors.length; i++) {
-      address rewardDistributor = rewardDistributors[i];
-      IRewardsDistributor(rewardDistributor).claimRewardToken(address(this));
+      // rewards are a bonus, a failing distributor must never block a withdrawal or a hard work
+      try IRewardsDistributor(rewardDistributors[i]).claimRewardToken(address(this), markets) {} catch {}
     }
+  }
+
+  /**
+  * Claims the ZK that the RewardPrePay contract holds for this strategy, if any. Strategies that
+  * were deployed before the pre-pay existed have no address set.
+  */
+  function _claimPendingPrePay() internal returns (uint256) {
+    address prePay = rewardPrePay();
+    if (prePay == address(0) || IRewardPrePay(prePay).claimable(address(this)) == 0) {
+      return 0;
+    }
+    return _claimPrePay();
   }
 
   function addRewardToken(address _token) public onlyGovernance {
@@ -260,18 +279,26 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
     address _rewardToken = rewardToken();
     address _universalLiquidator = universalLiquidator();
     address _underlying = underlying();
+    address prePay = rewardPrePay();
+    address prePayToken = prePay == address(0) ? address(0) : IRewardPrePay(prePay).ZK();
     for(uint256 i = 0; i < rewardTokens.length; i++){
       address token = rewardTokens[i];
       uint256 balance = IERC20(token).balanceOf(address(this));
 
-      if (token == IRewardPrePay(rewardPrePay()).ZK() && token == _underlying) {
-        balance = prePayAmount;
+      if (token == _underlying) {
+        // The strategy's balance of the underlying is the holders' principal. Only what the
+        // pre-pay contract just paid out in it is a reward.
+        balance = token == prePayToken ? prePayAmount : 0;
       }
 
       if (balance > 0 && token != _rewardToken){
         IERC20(token).safeApprove(_universalLiquidator, 0);
         IERC20(token).safeApprove(_universalLiquidator, balance);
-        IUniversalLiquidator(_universalLiquidator).swap(token, _rewardToken, balance, 1, address(this));
+        // Best effort: reward dust that swaps to nothing (a single wei is enough) or a dead route
+        // must not block a hard work or an exit. The tokens stay here for a later run.
+        try IUniversalLiquidator(_universalLiquidator).swap(token, _rewardToken, balance, 1, address(this)) {} catch {
+          IERC20(token).safeApprove(_universalLiquidator, 0);
+        }
       }
     }
 
@@ -297,8 +324,11 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
   * Returns the current balance.
   */
   function investedUnderlyingBalance() public view returns (uint256) {
-    uint256 balance = IERC20(underlying()).balanceOf(address(this));
-    return balance.add(storedBalance()).sub(pendingFee());
+    uint256 total = IERC20(underlying()).balanceOf(address(this)).add(storedBalance());
+    uint256 fee = pendingFee();
+    // the vault reads this on every deposit and withdrawal, so it must not underflow when a few
+    // wei of pending fee outlive the position
+    return total > fee ? total.sub(fee) : 0;
   }
 
   function _supply(uint256 amountUnderlying) internal {
@@ -307,19 +337,59 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
     }
     address _underlying = underlying();
     address _cToken = cToken();
-    uint256 supplyCap = IComptroller(comptroller()).supplyCaps(_cToken);
-    if (supplyCap == 0) {
-      supplyCap = type(uint256).max;
-    }
-    uint256 totalSupply = IERC20(_cToken).totalSupply().mul(CTokenInterface(_cToken).exchangeRateCurrent()).div(1e18);
-    if (totalSupply >= supplyCap) {
+    uint256 capacity = _mintCapacity();
+    if (capacity == 0) {
+      // the market does not take deposits right now, keep the funds idle in the strategy
       return;
-    } else if (supplyCap.sub(totalSupply) <= amountUnderlying) {
-      amountUnderlying = supplyCap.sub(totalSupply).sub(2);
+    }
+    if (amountUnderlying > capacity) {
+      amountUnderlying = capacity;
     }
     IERC20(_underlying).safeApprove(_cToken, 0);
     IERC20(_underlying).safeApprove(_cToken, amountUnderlying);
     CTokenInterface(_cToken).mint(amountUnderlying);
+  }
+
+  /**
+  * How much underlying the market accepts as new supply. Venus reverts mints while the action
+  * is paused, and a supply cap of 0 means "no deposits" (only type(uint256).max is uncapped).
+  */
+  function _mintCapacity() internal returns (uint256) {
+    address _cToken = cToken();
+    address _comptroller = comptroller();
+    if (IVenusComptroller(_comptroller).actionPaused(_cToken, ACTION_MINT)) {
+      return 0;
+    }
+    uint256 supplyCap = IComptroller(_comptroller).supplyCaps(_cToken);
+    if (supplyCap == type(uint256).max) {
+      return type(uint256).max;
+    }
+    uint256 totalSupply = IERC20(_cToken).totalSupply().mul(CTokenInterface(_cToken).exchangeRateCurrent()).div(1e18);
+    if (totalSupply.add(2) >= supplyCap) {
+      return 0;
+    }
+    return supplyCap.sub(totalSupply).sub(2);
+  }
+
+  /**
+  * How much more can be borrowed from the market, same pause and cap rules as _mintCapacity.
+  */
+  function _borrowCapacity() internal view returns (uint256) {
+    address _cToken = cToken();
+    address _comptroller = comptroller();
+    if (IVenusComptroller(_comptroller).actionPaused(_cToken, ACTION_BORROW)) {
+      return 0;
+    }
+    uint256 borrowCap = IComptroller(_comptroller).borrowCaps(_cToken);
+    if (borrowCap == type(uint256).max) {
+      return type(uint256).max;
+    }
+    // Venus counts the pool's bad debt against the cap as well
+    uint256 totalBorrow = CTokenInterface(_cToken).totalBorrows().add(IVenusVToken(_cToken).badDebt());
+    if (totalBorrow.add(2) >= borrowCap) {
+      return 0;
+    }
+    return borrowCap.sub(totalBorrow).sub(2);
   }
 
   function _borrow(uint256 amountUnderlying) internal {
@@ -335,11 +405,33 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
     }
     address _cToken = cToken();
     uint256 exchange = CTokenInterface(_cToken).exchangeRateCurrent();
-    if (amountUnderlying < exchange.div(1e18)){
-      CTokenInterface(_cToken).redeem(1);
+    // redeemUnderlying converts the amount to vTokens rounding down and reverts with
+    // "redeemAmount is zero" when those are worth nothing: any amount below one vToken on an
+    // 18-decimals asset, a 1-wei amount on a 6-decimals one. Redeem the smallest number of vTokens
+    // that pays out at least the amount instead (skipped if we do not hold that many).
+    uint256 tokens = amountUnderlying.mul(1e18).div(exchange);
+    if (tokens.mul(exchange).div(1e18) == 0) {
+      tokens = tokens.add(1);
+      if (tokens <= IERC20(_cToken).balanceOf(address(this))) {
+        CTokenInterface(_cToken).redeem(tokens);
+      }
       return;
     }
     CTokenInterface(_cToken).redeemUnderlying(amountUnderlying);
+  }
+
+  /**
+  * What the market can pay out right now. Venus keeps its reserves out of redemptions and rounds
+  * the vTokens it burns up, so a payout can exceed the request by up to one vToken's worth.
+  * Call it after interest has been accrued in this transaction.
+  */
+  function _redeemableCash() internal view returns (uint256) {
+    address _cToken = cToken();
+    uint256 locked = CTokenInterface(_cToken).totalReserves()
+      .add(IVenusVToken(_cToken).exchangeRateStored().div(1e18))
+      .add(1);
+    uint256 cash = CTokenInterface(_cToken).getCash();
+    return cash > locked ? cash.sub(locked) : 0;
   }
 
   function _repay(uint256 amountUnderlying) internal {
@@ -353,20 +445,38 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
     CTokenInterface(_cToken).repayBorrow(amountUnderlying);
   }
 
-  function _redeemMaximum() internal {
+  /**
+  * Redeems the whole position except the pending fee.
+  * allowPartial: when the market is short of cash, take what it can pay and leave the rest
+  * supplied. Only emergencyExit does that. withdrawAllToVault must be all or nothing: the vault
+  * calls it when the last holder burns the whole share supply (and from setStrategy) and treats
+  * what arrives as everything, so there the redemption is not capped and Venus reverts it when
+  * the market cannot pay in full.
+  */
+  function _redeemMaximum(bool allowPartial) internal {
     address _cToken = cToken();
-    uint256 available = CTokenInterface(_cToken).getCash();
-    // amount we supplied
+    // amount we supplied (this also accrues interest, which the liquidity read below relies on)
     uint256 supplied = CTokenInterface(_cToken).balanceOfUnderlying(address(this));
     // amount we borrowed
     uint256 borrowed = CTokenInterface(_cToken).borrowBalanceCurrent(address(this));
-    uint256 balance = supplied.sub(borrowed).sub(pendingFee().add(1));
+    uint256 available = allowPartial ? _redeemableCash() : type(uint256).max;
+    // the pending fee (plus one wei against rounding) stays supplied
+    uint256 reserve = pendingFee().add(1);
+    uint256 net = supplied.sub(borrowed);
+    // nothing left above the reserve once the position is already withdrawn: this used to
+    // underflow and made a second withdrawAllToVault (and with it vault.setStrategy) revert
+    uint256 balance = net > reserve ? Math.min(net.sub(reserve), available) : 0;
+    if (balance == 0 && borrowed == 0) {
+      return;
+    }
 
-    _redeemNoFlash(Math.min(balance, available), 0);
-    available = CTokenInterface(_cToken).getCash();
+    _redeemNoFlash(balance, 0);
+    if (allowPartial) {
+      available = _redeemableCash();
+    }
     supplied = CTokenInterface(_cToken).balanceOfUnderlying(address(this));
-    if (Math.min(supplied, available) > pendingFee()) {
-      _redeem(Math.min(supplied, available).sub(pendingFee().add(1)));
+    if (Math.min(supplied, available) > reserve) {
+      _redeem(Math.min(supplied, available).sub(reserve));
     }
   }
 
@@ -386,29 +496,11 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
       _redeemPartial(0);
       borrowTarget = borrowed;
     } else {
-      address _comptroller = comptroller();
-      uint256 borrowCap = IComptroller(_comptroller).borrowCaps(_cToken);
-      uint256 supplyCap = IComptroller(_comptroller).supplyCaps(_cToken);
-      if (borrowCap == 0) {
-        borrowCap = type(uint256).max;
+      // every borrowed token is supplied back, so both sides of the market have to take it
+      uint256 borrowAvail = Math.min(_borrowCapacity(), _mintCapacity());
+      if (borrowAvail < borrowTarget.sub(borrowed)) {
+        borrowTarget = borrowed.add(borrowAvail);
       }
-      if (supplyCap == 0) {
-        supplyCap = type(uint256).max;
-      }
-      uint256 totalBorrow = CTokenInterface(_cToken).totalBorrows();
-      uint256 totalSupply = IERC20(_cToken).totalSupply().mul(CTokenInterface(_cToken).exchangeRateCurrent()).div(1e18);
-      uint256 borrowAvail;
-      if (totalBorrow < borrowCap) {
-        borrowAvail = borrowCap.sub(totalBorrow).sub(2);
-        if (totalSupply < supplyCap) {
-          borrowAvail = Math.min(supplyCap.sub(totalSupply).sub(2), borrowAvail);
-        } else {
-          borrowAvail = 0;
-        }
-      } else {
-        borrowAvail = 0;
-      }
-      borrowTarget = Math.min(borrowTarget, borrowed.add(borrowAvail));
     }
 
     while (borrowed < borrowTarget) {
@@ -429,6 +521,9 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
     address _underlying = underlying();
     address _cToken = cToken();
     uint256 _denom = factorDenominator();
+    // The strategy can hold idle underlying (redemption dust, or funds the market would not take).
+    // `amount` is what has to be freed on top of that, so only the increase is counted below.
+    uint256 balanceBefore = IERC20(_underlying).balanceOf(address(this));
     // amount we supplied
     uint256 supplied = CTokenInterface(_cToken).balanceOfUnderlying(address(this));
     // amount we borrowed
@@ -447,15 +542,15 @@ contract VenusFoldStrategy is BaseUpgradeableStrategy {
       uint256 toRedeem = Math.min(supplied.sub(requiredCollateral), amount.add(toRepay));
       _redeem(toRedeem);
       // now we can repay our borrowed amount
-      uint256 balance = IERC20(_underlying).balanceOf(address(this));
-      _repay(Math.min(toRepay, balance));
+      uint256 freed = IERC20(_underlying).balanceOf(address(this)).sub(balanceBefore);
+      _repay(Math.min(toRepay, freed));
       // update the parameters
       borrowed = CTokenInterface(_cToken).borrowBalanceCurrent(address(this));
       supplied = CTokenInterface(_cToken).balanceOfUnderlying(address(this));
     }
-    uint256 underlyingBalance = IERC20(_underlying).balanceOf(address(this));
-    if (underlyingBalance < amount) {
-      uint256 toRedeem = amount.sub(underlyingBalance);
+    uint256 freedTotal = IERC20(_underlying).balanceOf(address(this)).sub(balanceBefore);
+    if (freedTotal < amount) {
+      uint256 toRedeem = amount.sub(freedTotal);
       uint256 balance = supplied.sub(borrowed);
       // redeem the most we can redeem
       _redeem(Math.min(toRedeem, balance));
